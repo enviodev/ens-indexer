@@ -9,7 +9,6 @@ import {
   hasNullByte,
   stripNullBytes,
   decodeDnsEncodedName,
-  emptyToUndefined,
   isIndexable,
   ADDR_REVERSE_NODE,
   setDomain,
@@ -333,12 +332,14 @@ indexer.onEvent(
 
   const resolverId = makeResolverId(event.chainId, event.srcAddress, node);
 
-  // upsert Resolver with the new contentHash
+  // upsert Resolver with the new contentHash. A cleared hash is stored as "0x", as the
+  // ENS subgraph stores it (src/resolver.ts handleContentHashChanged); only
+  // VersionChanged sets it back to null.
   await upsertResolver(context, {
     id: resolverId,
     domain_id: node,
     address: event.srcAddress,
-    contentHash: emptyToUndefined(hash),
+    contentHash: hash,
   });
 
   // log ContenthashChanged

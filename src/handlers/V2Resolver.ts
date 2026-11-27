@@ -146,7 +146,9 @@ indexer.onEvent({ contract: "V2Resolver", event: "TextUpdated", wildcard: true, 
 indexer.onEvent({ contract: "V2Resolver", event: "ContenthashUpdated", wildcard: true, where: onV2Chains }, async ({ event, context }) => {
   const { recordId, hash } = event.params;
   const record = await ensureRecord(context, event.chainId, event.srcAddress, recordId);
-  context.V2_record.set({ ...record, contenthash: hash === "0x" ? undefined : hash });
+  // Stored as emitted, so a cleared hash is "0x" (never set is null), as the ENS subgraph
+  // keeps it on the record it projects into the legacy Resolver row.
+  context.V2_record.set({ ...record, contenthash: hash });
   await emitRecordChange(context, event, record.id, { field: "contenthash", value: hash === "0x" ? null : hash });
   await refreshRecordSnapshots(context, event.chainId, event.srcAddress, record.id);
 });

@@ -188,6 +188,22 @@ describe("Resolver", () => {
   // ─── ContenthashChanged ───────────────────────────────────────────────
 
   describe("ContenthashChanged", () => {
+    it("keeps a cleared content hash as 0x, and VersionChanged sets it to null", async () => {
+      // As the ENS subgraph does (src/resolver.ts handleContentHashChanged, handleVersionChanged).
+      const resolver = "0x5900000000000000000000000000000000000c11";
+      const node = "0x00000000000000000000000000000000000000000000000000000000000c1ea4";
+      const indexer = createTestIndexer();
+      const run = (items: any[]) => indexer.process({ chains: { 1: { simulate: items } } });
+      const at = (n: number) => ({ block: { number: n, timestamp: 1_790_000_000 + n } });
+      const id = makeResolverId(1, resolver, node);
+      await run([{ contract: "Resolver", event: "ContenthashChanged", srcAddress: resolver, ...at(26_400_000), params: { node, hash: "0xe301" } }]);
+      expect((await indexer.Subgraph_resolver.getOrThrow(id)).contentHash).toBe("0xe301");
+      await run([{ contract: "Resolver", event: "ContenthashChanged", srcAddress: resolver, ...at(26_400_001), params: { node, hash: "0x" } }]);
+      expect((await indexer.Subgraph_resolver.getOrThrow(id)).contentHash).toBe("0x");
+      await run([{ contract: "Resolver", event: "VersionChanged", srcAddress: resolver, ...at(26_400_002), params: { node, newVersion: 1n } }]);
+      expect((await indexer.Subgraph_resolver.getOrThrow(id)).contentHash).toBeUndefined();
+    }, 120_000);
+
     it("stores content hash on resolver and logs ContenthashChanged", async () => {
       const indexer = createTestIndexer();
 

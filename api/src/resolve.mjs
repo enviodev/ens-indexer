@@ -68,16 +68,20 @@ async function recordsFromNodeResolver(chainId, resolver, node, coinTypes, textK
   const addresses = await q(`SELECT "coinType", value FROM resolver_address_record WHERE address = $1 AND node = $2 AND "chainId" = $3`, [resolver, node, chainId]);
   const texts = await q(`SELECT key, value FROM resolver_text_record WHERE address = $1 AND node = $2 AND "chainId" = $3`, [resolver, node, chainId]);
   const [row] = await q(`SELECT "contentHash" FROM subgraph_resolver WHERE id = $1 AND "chainId" = $2`, [`${chainId}-${resolver}-${node}`, chainId]);
-  if (addresses.length === 0 && texts.length === 0 && !row?.contentHash) return undefined;
+  if (addresses.length === 0 && texts.length === 0 && !hasContenthash(row?.contentHash)) return undefined;
   return shape(addresses, texts, row?.contentHash, coinTypes, textKeys, "node-record");
 }
+
+// The indexed tables keep a cleared contenthash as "0x" (as the ENS subgraph does);
+// resolution reports it as null, like an unset one.
+const hasContenthash = (v) => v != null && v !== "0x";
 
 function shape(addresses, texts, contenthash, coinTypes, textKeys, source, recordId) {
   const addrOut = {};
   for (const a of addresses) if (!coinTypes || coinTypes.includes(String(a.coinType))) addrOut[String(a.coinType)] = a.value;
   const textOut = {};
   for (const t of texts) if (!textKeys || textKeys.includes(t.key)) textOut[t.key] = t.value;
-  return { addresses: addrOut, texts: textOut, contenthash: contenthash ?? null, recordSource: source, recordId };
+  return { addresses: addrOut, texts: textOut, contenthash: hasContenthash(contenthash) ? contenthash : null, recordSource: source, recordId };
 }
 
 // Mainnet keeps one domain_resolver_relation row per registry. Once a node is

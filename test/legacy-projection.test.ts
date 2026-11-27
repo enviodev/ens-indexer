@@ -195,4 +195,47 @@ describe("ENSv2 resolver records in the legacy Resolver row", () => {
     expect(row.texts).toBeUndefined();
     expect((await indexer.Subgraph_domain.getOrThrow(node)).resolvedAddress_id).toBeUndefined();
   }, 120_000);
+
+  it("falls back to the default EVM address and keeps a cleared contenthash as 0x (simulated, Sepolia)", async () => {
+    // ens-subgraph v2.2.1: addr is the coin type 60 address, else the ENSIP-19 default EVM
+    // address (coin type 2147483648); a set coin type 60 address wins. A cleared contenthash
+    // stays "0x" on the record and in the projection.
+    const CHAIN = 11155111;
+    const ETH_REGISTRY = "0xd4ebcbbdf463c9c45784603db0ddd499bc44a8b4";
+    const resolver = "0x5900000000000000000000000000000000000e07";
+    const owner = "0x00000000000000000000000000000000000b0b04";
+    const fallback = "0x00000000000000000000000000000000000de7a0";
+    const eth = "0x00000000000000000000000000000000000e7e00";
+    const label = "defaultevm";
+    const node = namehash(`${label}.eth`);
+    const tokenId = BigInt(keccak256(toBytes(label)));
+    const dns = "0x0a64656661756c7465766d03657468" + "00";
+    const at = (n: number, logIndex: number) => ({ block: { number: n, timestamp: 1_790_000_000 + n }, logIndex });
+    const indexer = createTestIndexer();
+    const run = (items: any[]) => indexer.process({ chains: { [CHAIN]: { simulate: items } } });
+    await run([
+      { contract: "V2Registry", event: "LabelRegistered", srcAddress: ETH_REGISTRY, ...at(12_000_600, 1),
+        params: { tokenId, labelHash: keccak256(toBytes(label)), label, owner, expiry: 9_999_999_999n, sender: owner } },
+      { contract: "V2Registry", event: "ResolverUpdated", srcAddress: ETH_REGISTRY, ...at(12_000_600, 2), params: { tokenId, resolver, sender: owner } },
+      { contract: "V2Resolver", event: "Linked", srcAddress: resolver, ...at(12_000_601, 1), params: { recordId: 1n, node, name: dns } },
+      { contract: "V2Resolver", event: "AddressUpdated", srcAddress: resolver, ...at(12_000_601, 2), params: { recordId: 1n, coinType: 2147483648n, addressBytes: fallback } },
+      { contract: "V2Resolver", event: "ContenthashUpdated", srcAddress: resolver, ...at(12_000_601, 3), params: { recordId: 1n, hash: "0xe301" } },
+    ]);
+    const id = `${CHAIN}-${resolver}-${node}`;
+    let row = await indexer.Subgraph_resolver.getOrThrow(id);
+    expect(row.addr_id).toBe(fallback);
+    expect(row.coinTypes).toEqual([2147483648n]);
+    expect((await indexer.Subgraph_domain.getOrThrow(node)).resolvedAddress_id).toBe(fallback);
+    // A coin type 60 address overrides the default; clearing it brings the default back.
+    await run([{ contract: "V2Resolver", event: "AddressUpdated", srcAddress: resolver, ...at(12_000_602, 1), params: { recordId: 1n, coinType: 60n, addressBytes: eth } }]);
+    expect((await indexer.Subgraph_resolver.getOrThrow(id)).addr_id).toBe(eth);
+    await run([
+      { contract: "V2Resolver", event: "AddressUpdated", srcAddress: resolver, ...at(12_000_603, 1), params: { recordId: 1n, coinType: 60n, addressBytes: "0x" } },
+      { contract: "V2Resolver", event: "ContenthashUpdated", srcAddress: resolver, ...at(12_000_603, 2), params: { recordId: 1n, hash: "0x" } },
+    ]);
+    row = await indexer.Subgraph_resolver.getOrThrow(id);
+    expect(row.addr_id).toBe(fallback);
+    expect(row.contentHash).toBe("0x");
+    expect((await indexer.Subgraph_domain.getOrThrow(node)).resolvedAddress_id).toBe(fallback);
+  }, 120_000);
 });

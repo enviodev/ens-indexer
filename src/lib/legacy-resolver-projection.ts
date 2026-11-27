@@ -5,7 +5,8 @@
 //
 // A Domain whose resolver is <resolver>-<node> gets a legacy Resolver row for it. If the
 // resolver links the node to a record (PermissionedResolver), the row is a snapshot of
-// that record: addr (the 20-byte coin type 60 address), coinTypes and texts (every key
+// that record: addr (the 20-byte coin type 60 address, else the ENSIP-19 default EVM
+// address), coinTypes and texts (every key
 // ever set, cleared ones included) and contentHash; Domain.resolvedAddress is the addr.
 // An unlinked node (record 0) has an empty snapshot. A node-keyed resolver keeps the
 // row its own events build, and Domain.resolvedAddress takes that row's addr.
@@ -13,6 +14,8 @@ import type { handlerContext } from "./helpers";
 import { setDomain, upsertAccount, upsertResolver } from "./helpers";
 
 const isAddress20 = (v: string | undefined) => v !== undefined && /^0x[0-9a-fA-F]{40}$/.test(v);
+// ENSIP-19 default EVM coin type (1 << 31).
+const DEFAULT_EVM_COIN_TYPE = 2147483648n;
 
 /**
  * Bring the legacy Resolver row for (resolver, node) in line with the ENSv2 record the
@@ -43,8 +46,12 @@ export async function refreshLegacyResolverSnapshot(
     if (domain.resolvedAddress_id !== undefined) setDomain(context, { ...domain, resolvedAddress_id: undefined });
     return;
   }
+  // addr() as PermissionedResolver answers it: the coin type 60 address, or the ENSIP-19
+  // default EVM address when coin type 60 is unset. A cleared address has no row here.
+  // (ens-subgraph v2.2.1 replaceLegacyResolverSnapshot)
   const eth = (await context.V2_record_address.get(`${record.id}-60`))?.value;
-  const addr = isAddress20(eth) ? eth!.toLowerCase() : undefined;
+  const effective = eth ?? (await context.V2_record_address.get(`${record.id}-${DEFAULT_EVM_COIN_TYPE}`))?.value;
+  const addr = isAddress20(effective) ? effective!.toLowerCase() : undefined;
   if (addr) upsertAccount(context, addr);
   const coinTypes = record.coinTypesSeen && record.coinTypesSeen.length ? record.coinTypesSeen : undefined;
   const texts = record.textKeysSeen && record.textKeysSeen.length ? record.textKeysSeen : undefined;
