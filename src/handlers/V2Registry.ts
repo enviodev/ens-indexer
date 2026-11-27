@@ -395,16 +395,21 @@ const isKnownRegistry = async (context: handlerContext, chainId: number, address
   seedKind(chainId, address) !== undefined ||
   (await context.V2_registry.get(makeV2RegistryId(chainId, address))) !== undefined;
 
+// A transfer moves the token only when its value is above 0 (ERC1155Singleton._update),
+// and only then is `from` checked against the owner: anyone can emit a zero-value
+// TransferSingle for any token, so those are skipped.
 indexer.onEvent({ contract: "V2Registry", event: "TransferSingle", wildcard: true, where: onV2Chains }, async ({ event, context }) => {
   if (!(await isKnownRegistry(context, event.chainId, event.srcAddress))) return;
-  const { operator, from, to, id } = event.params;
+  const { operator, from, to, id, value } = event.params;
+  if (value === 0n) return;
   await applyTransfer(event, context, operator, from, to, id, makeV2EventId(event.chainId, event.block.number, event.logIndex));
 });
 
 indexer.onEvent({ contract: "V2Registry", event: "TransferBatch", wildcard: true, where: onV2Chains }, async ({ event, context }) => {
   if (!(await isKnownRegistry(context, event.chainId, event.srcAddress))) return;
-  const { operator, from, to, ids } = event.params;
+  const { operator, from, to, ids, values } = event.params;
   for (const [i, id] of ids.entries()) {
+    if (values[i] === 0n) continue;
     await applyTransfer(event, context, operator, from, to, id, `${makeV2EventId(event.chainId, event.block.number, event.logIndex)}-${i}`);
   }
 });

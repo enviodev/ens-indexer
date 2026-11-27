@@ -516,6 +516,39 @@ describe("transfers on a registry nothing links to", () => {
   });
 });
 
+describe("zero-value transfers", () => {
+  // ERC1155Singleton._update moves a token only when value > 0, and checks the owner only
+  // then: anyone can emit TransferSingle(self, self, to, id, 0) for any token.
+  it("leave the holder unchanged; a value-1 transfer moves it (simulated, Sepolia)", async () => {
+    const label = "zerovalue";
+    const tokenId = BigInt(keccak256(toBytes(label)));
+    const node = namehash(`${label}.eth`);
+    const OWNER = "0x00000000000000000000000000000000000b0b05";
+    const STRANGER = "0x00000000000000000000000000000000000bad05";
+    const NEXT = "0x00000000000000000000000000000000000c0c05";
+    const at = (n: number, logIndex: number) => ({ block: { number: n, timestamp: 1_790_000_000 + n }, logIndex });
+    const indexer = createTestIndexer();
+    const run = (items: any[]) => indexer.process({ chains: { [CHAIN]: { simulate: items } } });
+    const domainId = makeV2DomainId(CHAIN, ETH_REGISTRY, tokenId);
+    await run([
+      { contract: "V2Registry", event: "LabelRegistered", srcAddress: ETH_REGISTRY, ...at(12_000_700, 1),
+        params: { tokenId, labelHash: keccak256(toBytes(label)), label, owner: OWNER, expiry: 9_999_999_999n, sender: OWNER } },
+      { contract: "V2Registry", event: "TransferSingle", srcAddress: ETH_REGISTRY, ...at(12_000_701, 1),
+        params: { operator: STRANGER, from: STRANGER, to: STRANGER, id: tokenId, value: 0n } },
+      { contract: "V2Registry", event: "TransferBatch", srcAddress: ETH_REGISTRY, ...at(12_000_701, 2),
+        params: { operator: OWNER, from: OWNER, to: STRANGER, ids: [tokenId], values: [0n] } },
+    ]);
+    expect((await indexer.V2_domain.getOrThrow(domainId)).owner).toBe(OWNER);
+    expect((await indexer.Subgraph_domain.getOrThrow(node)).owner_id).toBe(OWNER);
+    await run([
+      { contract: "V2Registry", event: "TransferSingle", srcAddress: ETH_REGISTRY, ...at(12_000_702, 1),
+        params: { operator: OWNER, from: OWNER, to: NEXT, id: tokenId, value: 1n } },
+    ]);
+    expect((await indexer.V2_domain.getOrThrow(domainId)).owner).toBe(NEXT);
+    expect((await indexer.Subgraph_domain.getOrThrow(node)).owner_id).toBe(NEXT);
+  });
+});
+
 describe("node-keyed records and VersionChanged", () => {
   it("clears a resolver's node-keyed records for the node when its version changes", async () => {
     const resolver = "0x5900000000000000000000000000000000000e04";
