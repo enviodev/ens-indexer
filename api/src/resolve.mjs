@@ -42,10 +42,11 @@ export async function walkV2(chainId, name, now = BigInt(Math.floor(Date.now() /
 async function recordsFromV2Resolver(chainId, resolver, node, coinTypes, textKeys) {
   const resolverId = `${chainId}-${resolver}`;
   const [link] = await q(`SELECT record_id FROM v2_record_link WHERE id = $1 AND "chainId" = $2 AND active`, [`${resolverId}-${node}`, chainId]);
-  let recordId = link?.record_id;
+  // A node unlinked to record 0 also falls back to the default record (the root node's).
+  let recordId = link?.record_id?.endsWith("-0") ? undefined : link?.record_id;
   if (!recordId) {
     const [fallback] = await q(`SELECT record_id FROM v2_record_link WHERE id = $1 AND "chainId" = $2 AND active`, [`${resolverId}-${ROOT}`, chainId]);
-    recordId = fallback?.record_id;
+    recordId = fallback?.record_id?.endsWith("-0") ? undefined : fallback?.record_id;
   }
   if (!recordId) return undefined;
   const [record] = await q(`SELECT contenthash, "primaryName" FROM v2_record WHERE id = $1 AND "chainId" = $2`, [recordId, chainId]);

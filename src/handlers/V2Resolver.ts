@@ -1,9 +1,9 @@
 import { indexer } from "envio";
 import { onV2Chains } from "../lib/v2-deployments";
-import { decodeDnsEncodedName, namehashFromLabels, type handlerContext } from "../lib/helpers";
+import { ROOT_NODE, decodeDnsEncodedName, namehashFromLabels, type handlerContext } from "../lib/helpers";
 import { ensureV2Resolver, makeV2RegistryId, nullableAddress } from "../lib/v2-helpers";
 import { emitNameEvent } from "../lib/name-events";
-import { refreshLegacyResolverSnapshot, refreshRecordSnapshots } from "../lib/legacy-resolver-projection";
+import { refreshDefaultRecordConsumers, refreshLegacyResolverSnapshot, refreshRecordSnapshots } from "../lib/legacy-resolver-projection";
 
 // ─── Discovery ───────────────────────────────────────────────────────────────
 // Record events are matched on any address (wildcard), so records written before
@@ -86,6 +86,8 @@ indexer.onEvent({ contract: "V2Resolver", event: "Linked", wildcard: true, where
     updatedBlock: event.block.number,
   });
   await refreshLegacyResolverSnapshot(context, event.chainId, event.srcAddress, node);
+  // The root node's record is the resolver's default: names without their own record follow it.
+  if (node === ROOT_NODE) await refreshDefaultRecordConsumers(context, event.chainId, event.srcAddress);
 });
 
 indexer.onEvent({ contract: "V2Resolver", event: "Cleared", wildcard: true, where: onV2Chains }, async ({ event, context }) => {

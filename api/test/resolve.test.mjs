@@ -33,6 +33,14 @@ test("a v2 name on a node-keyed resolver gets every record, not only those set s
   assert.ok(Object.keys(r.texts).length >= 10, `texts: ${Object.keys(r.texts).length}`);
 });
 
+test("a v2 name with no record of its own resolves from its resolver's default record", { skip }, async () => {
+  // ethbeggar.eth points at a PermissionedResolver that links no record to the name; the
+  // resolver answers from the record linked to the root node.
+  const r = await resolveName(1, "ethbeggar.eth");
+  assert.equal(r.authority, "v2");
+  assert.equal(r.addresses["60"], "0xe77668792d4348cffec7b42d5e8a2211bfe43f5d");
+});
+
 test("the unified view answers a lookup by name without JIT or a scan of v2_domain", { skip }, async () => {
   // With JIT on, the view's high estimated cost made every query compile for about 1 s.
   const [{ jit }] = await q("SHOW jit");

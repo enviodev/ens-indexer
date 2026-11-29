@@ -238,4 +238,66 @@ describe("ENSv2 resolver records in the legacy Resolver row", () => {
     expect(row.contentHash).toBe("0x");
     expect((await indexer.Subgraph_domain.getOrThrow(node)).resolvedAddress_id).toBe(fallback);
   }, 120_000);
+
+  it("answers a name without its own record from the resolver's default record (simulated, Sepolia)", async () => {
+    // ens-subgraph v2.3.3/v2.3.4: a PermissionedResolver answers for a node without its own
+    // record from the record linked to the root node, also when the node was unlinked to
+    // record 0. A change to the default record reaches every such name; a name with its own
+    // record, or on another resolver, is untouched.
+    const CHAIN = 11155111;
+    const ETH_REGISTRY = "0xd4ebcbbdf463c9c45784603db0ddd499bc44a8b4";
+    const resolver = "0x5900000000000000000000000000000000000e08";
+    const other = "0x5900000000000000000000000000000000000e09";
+    const owner = "0x00000000000000000000000000000000000b0b05";
+    const a = "0x00000000000000000000000000000000000000a1";
+    const b = "0x00000000000000000000000000000000000000b2";
+    const mine = "0x00000000000000000000000000000000000000c3";
+    const ROOT = `0x${"00".repeat(32)}`;
+    const names = ["plainname", "ownrecord", "movedaway"];
+    const node = (l: string) => namehash(`${l}.eth`);
+    const dns = (l: string) => `0x${l.length.toString(16).padStart(2, "0")}${Buffer.from(l).toString("hex")}03657468` + "00";
+    const at = (n: number, logIndex: number) => ({ block: { number: n, timestamp: 1_790_000_000 + n }, logIndex });
+    const indexer = createTestIndexer();
+    const run = (items: any[]) => indexer.process({ chains: { [CHAIN]: { simulate: items } } });
+    const addr = async (l: string) => (await indexer.Subgraph_domain.getOrThrow(node(l))).resolvedAddress_id;
+    const row = (l: string, r = resolver) => indexer.Subgraph_resolver.getOrThrow(`${CHAIN}-${r}-${node(l)}`);
+    // Every name selects the resolver before it has a default record.
+    await run(names.flatMap((l, i) => [
+      { contract: "V2Registry", event: "LabelRegistered", srcAddress: ETH_REGISTRY, ...at(12_000_700, 2 * i + 1),
+        params: { tokenId: BigInt(keccak256(toBytes(l))), labelHash: keccak256(toBytes(l)), label: l, owner, expiry: 9_999_999_999n, sender: owner } },
+      { contract: "V2Registry", event: "ResolverUpdated", srcAddress: ETH_REGISTRY, ...at(12_000_700, 2 * i + 2),
+        params: { tokenId: BigInt(keccak256(toBytes(l))), resolver, sender: owner } },
+    ]));
+    expect(await addr("plainname")).toBeUndefined();
+    // ownrecord gets a record of its own; then the default record is linked and set.
+    await run([
+      { contract: "V2Resolver", event: "Linked", srcAddress: resolver, ...at(12_000_701, 1), params: { recordId: 2n, node: node("ownrecord"), name: dns("ownrecord") } },
+      { contract: "V2Resolver", event: "AddressUpdated", srcAddress: resolver, ...at(12_000_701, 2), params: { recordId: 2n, coinType: 60n, addressBytes: mine } },
+      { contract: "V2Resolver", event: "AddressUpdated", srcAddress: resolver, ...at(12_000_702, 1), params: { recordId: 1n, coinType: 60n, addressBytes: a } },
+      { contract: "V2Resolver", event: "TextUpdated", srcAddress: resolver, ...at(12_000_702, 2), params: { recordId: 1n, keyHash: "avatar", key: "avatar", value: "x" } },
+      { contract: "V2Resolver", event: "Linked", srcAddress: resolver, ...at(12_000_702, 3), params: { recordId: 1n, node: ROOT, name: "0x00" } },
+    ]);
+    expect(await addr("plainname")).toBe(a);
+    expect((await row("plainname")).texts).toEqual(["avatar"]);
+    expect(await addr("movedaway")).toBe(a);
+    expect(await addr("ownrecord")).toBe(mine);
+    // movedaway switches resolver; a change to the default reaches only plainname.
+    await run([
+      { contract: "V2Registry", event: "ResolverUpdated", srcAddress: ETH_REGISTRY, ...at(12_000_703, 1),
+        params: { tokenId: BigInt(keccak256(toBytes("movedaway"))), resolver: other, sender: owner } },
+      { contract: "V2Resolver", event: "AddressUpdated", srcAddress: resolver, ...at(12_000_703, 2), params: { recordId: 1n, coinType: 60n, addressBytes: b } },
+    ]);
+    expect(await addr("plainname")).toBe(b);
+    expect(await addr("ownrecord")).toBe(mine);
+    expect(await addr("movedaway")).toBeUndefined();
+    expect((await row("movedaway")).addr_id).toBe(a); // the old resolver's row is left as it was
+    // Unlinking ownrecord to record 0 falls back to the default.
+    await run([{ contract: "V2Resolver", event: "Linked", srcAddress: resolver, ...at(12_000_704, 1), params: { recordId: 0n, node: node("ownrecord"), name: dns("ownrecord") } }]);
+    expect(await addr("ownrecord")).toBe(b);
+    // Unlinking the default empties the names that relied on it.
+    await run([{ contract: "V2Resolver", event: "Linked", srcAddress: resolver, ...at(12_000_705, 1), params: { recordId: 0n, node: ROOT, name: "0x00" } }]);
+    expect(await addr("plainname")).toBeUndefined();
+    expect(await addr("ownrecord")).toBeUndefined();
+    expect((await row("plainname")).texts).toBeUndefined();
+  }, 120_000);
 });
