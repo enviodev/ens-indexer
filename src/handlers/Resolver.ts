@@ -5,7 +5,7 @@ import {
   upsertAccount,
   upsertResolver,
   sharedEventValues,
-  uniq,
+  addToList,
   hasNullByte,
   stripNullBytes,
   decodeDnsEncodedName,
@@ -106,7 +106,7 @@ indexer.onEvent(
   // add coinType to resolver's coinTypes array
   context.Subgraph_resolver.set({
     ...resolver,
-    coinTypes: uniq([...(resolver.coinTypes ?? []), coinType]),
+    coinTypes: addToList(resolver.coinTypes, coinType),
   });
 
   // log MulticoinAddrChanged
@@ -288,7 +288,7 @@ async function applyTextChanged(
   // add sanitized key to resolver's texts array
   context.Subgraph_resolver.set({
     ...resolver,
-    texts: uniq([...(resolver.texts ?? []), sanitizedKey]),
+    texts: addToList(resolver.texts, sanitizedKey),
   });
 
   // log TextChanged
@@ -558,7 +558,7 @@ async function addDnsTextKey(
   });
   context.Subgraph_resolver.set({
     ...resolver,
-    texts: uniq([...(resolver.texts ?? []), key]),
+    texts: addToList(resolver.texts, key),
   });
 }
 

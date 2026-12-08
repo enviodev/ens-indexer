@@ -16,6 +16,7 @@ import {
   namespaceForNewDomain,
   setRegistration,
 } from "../lib/helpers";
+import { knownLabel } from "../lib/labels";
 import { zeroAddress } from "viem";
 
 import {
@@ -74,14 +75,15 @@ indexer.onEvent(
   }
 
   // Get or create the domain
+  const labelName = knownLabel(labelHash);
   let domain = await context.Subgraph_domain.get(node);
   if (!domain) {
     // Handle preminted names edge case: if domain doesn't exist yet,
     // create it (normally Registry.NewOwner creates it first)
     setDomain(context, {
       id: node,
-      name: undefined,
-      labelName: undefined,
+      name: labelName && `${labelName}.${managedName}`,
+      labelName,
       labelhash: labelHash,
       parent_id: managedNode,
       subdomainCount: 0,
@@ -115,6 +117,7 @@ indexer.onEvent(
     registrationDate: BigInt(event.block.timestamp),
     expiryDate: expires,
     registrant_id: owner,
+    ...(labelName && { labelName }),
   });
 
   // Log NameRegistered

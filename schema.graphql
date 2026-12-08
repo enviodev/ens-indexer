@@ -522,6 +522,19 @@ type v2_registry_edge @index(fields: ["childRegistry", "active"]) {
   sender: String
 }
 
+# How often a registry's names were rewritten (src/lib/v2-helpers.ts MAX_REGISTRY_PUSHES).
+type internal_v2_registry_push {
+  id: ID!                         # registry id
+  count: Int!
+}
+
+# The names a record or a resolver's default record is copied to (src/lib/followers.ts).
+type internal_v2_follower {
+  id: ID!                         # {key} (its count), {key}/{index} or {key}/{node}
+  node: String
+  index: Int!
+}
+
 # Nodes whose legacy subgraph_* rows the ENSv2 projection owns (a REGISTERED v2 name
 # on a proven, non-root path). While active, v1 Registry, BaseRegistrar and
 # NameWrapper events for the node only write their event rows. See

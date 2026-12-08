@@ -1,9 +1,10 @@
 import { indexer } from "envio";
 import { onV2Chains } from "../lib/v2-deployments";
-import { ROOT_NODE, decodeDnsEncodedName, namehashFromLabels, type handlerContext } from "../lib/helpers";
+import { ROOT_NODE, addToList, isIndexable, decodeDnsEncodedName, namehashFromLabels, type handlerContext } from "../lib/helpers";
 import { ensureV2Resolver, makeV2RegistryId, nullableAddress } from "../lib/v2-helpers";
 import { emitNameEvent } from "../lib/name-events";
-import { refreshDefaultRecordConsumers, refreshLegacyResolverSnapshot, refreshRecordSnapshots } from "../lib/legacy-resolver-projection";
+import { follow, recordKey } from "../lib/followers";
+import { followingLinks, refreshDefaultRecordConsumers, refreshLegacyResolverSnapshot, refreshRecordSnapshots } from "../lib/legacy-resolver-projection";
 
 // ─── Discovery ───────────────────────────────────────────────────────────────
 // Record events are matched on any address (wildcard), so records written before
@@ -47,24 +48,23 @@ async function ensureRecord(context: handlerContext, chainId: number, resolver: 
   return row;
 }
 
-// A record can back several names (aliases): emit one change per linked name.
+// A record can back several names (aliases): emit one change per linked name, up to
+// MAX_FOLLOWERS names (src/lib/followers.ts).
 async function emitRecordChange(
   context: handlerContext,
   event: { chainId: number; srcAddress: string; block: { number: number; timestamp: number }; logIndex: number; transaction: { hash: string } },
-  recordRowId: string,
+  record: { id: string; resolver_id: string },
   detail: Record<string, unknown>,
 ) {
   // Sorted by link id so each name's event id does not depend on lookup order.
-  const links = (await context.V2_record_link.getWhere({ record_id: { _eq: recordRowId } }))
-    .filter((l) => l.active)
-    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const links = await followingLinks(context, record);
   const resolver = event.srcAddress.toLowerCase();
   if (links.length === 0) {
-    emitNameEvent(context, event, { kind: "RECORD", protocol: "v2", address: resolver, detail: { resolver, record: recordRowId, ...detail } });
+    emitNameEvent(context, event, { kind: "RECORD", protocol: "v2", address: resolver, detail: { resolver, record: record.id, ...detail } });
     return;
   }
   links.forEach((l, i) =>
-    emitNameEvent(context, event, { kind: "RECORD", protocol: "v2", node: l.node, name: l.name, address: resolver, seq: i, detail: { resolver, record: recordRowId, ...detail } }),
+    emitNameEvent(context, event, { kind: "RECORD", protocol: "v2", node: l.node, name: l.name, address: resolver, seq: i, detail: { resolver, record: record.id, ...detail } }),
   );
 }
 
@@ -85,6 +85,7 @@ indexer.onEvent({ contract: "V2Resolver", event: "Linked", wildcard: true, where
     active: true,
     updatedBlock: event.block.number,
   });
+  if (recordId !== 0n) await follow(context, recordKey(record.id), node);
   await refreshLegacyResolverSnapshot(context, event.chainId, event.srcAddress, node);
   // The root node's record is the resolver's default: names without their own record follow it.
   if (node === ROOT_NODE) await refreshDefaultRecordConsumers(context, event.chainId, event.srcAddress);
@@ -112,37 +113,41 @@ indexer.onEvent({ contract: "V2Resolver", event: "Cleared", wildcard: true, wher
     context.V2_record_interface.deleteUnsafe(row.id);
   }
   // Every value of the record is gone: one change per linked name.
-  await emitRecordChange(context, event, id, { field: "cleared" });
+  await emitRecordChange(context, event, record, { field: "cleared" });
 });
 
 indexer.onEvent({ contract: "V2Resolver", event: "AddressUpdated", wildcard: true, where: onV2Chains }, async ({ event, context }) => {
   const { recordId, coinType, addressBytes } = event.params;
   const record = await ensureRecord(context, event.chainId, event.srcAddress, recordId);
-  if (!(record.coinTypesSeen ?? []).includes(coinType)) context.V2_record.set({ ...record, coinTypesSeen: [...(record.coinTypesSeen ?? []), coinType] });
+  const coinTypesSeen = addToList(record.coinTypesSeen, coinType);
+  if (coinTypesSeen !== record.coinTypesSeen) context.V2_record.set({ ...record, coinTypesSeen });
   const id = `${record.id}-${coinType}`;
   if (addressBytes === "0x") {
     context.V2_record_address.deleteUnsafe(id);
-    await emitRecordChange(context, event, record.id, { field: "address", coinType, value: null });
+    await emitRecordChange(context, event, record, { field: "address", coinType, value: null });
   } else {
     context.V2_record_address.set({ id, record_id: record.id, coinType, value: addressBytes });
-    await emitRecordChange(context, event, record.id, { field: "address", coinType, value: addressBytes });
+    await emitRecordChange(context, event, record, { field: "address", coinType, value: addressBytes });
   }
-  await refreshRecordSnapshots(context, event.chainId, event.srcAddress, record.id);
+  await refreshRecordSnapshots(context, event.chainId, event.srcAddress, record);
 });
 
 indexer.onEvent({ contract: "V2Resolver", event: "TextUpdated", wildcard: true, where: onV2Chains }, async ({ event, context }) => {
   const { recordId, key, value } = event.params;
   const record = await ensureRecord(context, event.chainId, event.srcAddress, recordId);
-  if (!(record.textKeysSeen ?? []).includes(key)) context.V2_record.set({ ...record, textKeysSeen: [...(record.textKeysSeen ?? []), key] });
+  // The key is part of the row id, and Postgres refuses an oversized one.
+  if (!isIndexable(key)) return;
+  const textKeysSeen = addToList(record.textKeysSeen, key);
+  if (textKeysSeen !== record.textKeysSeen) context.V2_record.set({ ...record, textKeysSeen });
   const id = `${record.id}-${key}`;
   if (value === "") {
     context.V2_record_text.deleteUnsafe(id);
-    await emitRecordChange(context, event, record.id, { field: "text", key, value: null });
+    await emitRecordChange(context, event, record, { field: "text", key, value: null });
   } else {
     context.V2_record_text.set({ id, record_id: record.id, key, value });
-    await emitRecordChange(context, event, record.id, { field: "text", key, value });
+    await emitRecordChange(context, event, record, { field: "text", key, value });
   }
-  await refreshRecordSnapshots(context, event.chainId, event.srcAddress, record.id);
+  await refreshRecordSnapshots(context, event.chainId, event.srcAddress, record);
 });
 
 indexer.onEvent({ contract: "V2Resolver", event: "ContenthashUpdated", wildcard: true, where: onV2Chains }, async ({ event, context }) => {
@@ -151,19 +156,20 @@ indexer.onEvent({ contract: "V2Resolver", event: "ContenthashUpdated", wildcard:
   // Stored as emitted, so a cleared hash is "0x" (never set is null), as the ENS subgraph
   // keeps it on the record it projects into the legacy Resolver row.
   context.V2_record.set({ ...record, contenthash: hash });
-  await emitRecordChange(context, event, record.id, { field: "contenthash", value: hash === "0x" ? null : hash });
-  await refreshRecordSnapshots(context, event.chainId, event.srcAddress, record.id);
+  await emitRecordChange(context, event, record, { field: "contenthash", value: hash === "0x" ? null : hash });
+  await refreshRecordSnapshots(context, event.chainId, event.srcAddress, record);
 });
 
 indexer.onEvent({ contract: "V2Resolver", event: "NameUpdated", wildcard: true, where: onV2Chains }, async ({ event, context }) => {
   const { recordId, primaryName } = event.params;
   const record = await ensureRecord(context, event.chainId, event.srcAddress, recordId);
   context.V2_record.set({ ...record, primaryName: primaryName === "" ? undefined : primaryName });
-  await emitRecordChange(context, event, record.id, { field: "name", value: primaryName === "" ? null : primaryName });
+  await emitRecordChange(context, event, record, { field: "name", value: primaryName === "" ? null : primaryName });
 });
 
 indexer.onEvent({ contract: "V2Resolver", event: "DataUpdated", wildcard: true, where: onV2Chains }, async ({ event, context }) => {
   const { recordId, key, value } = event.params;
+  if (!isIndexable(key)) return; // part of the row id
   const record = await ensureRecord(context, event.chainId, event.srcAddress, recordId);
   const id = `${record.id}-${key}`;
   if (value === "0x") {

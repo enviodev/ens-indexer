@@ -12,8 +12,12 @@
 // neither record, the snapshot is empty. A node-keyed resolver (no link for the node or
 // the root) keeps the row its own events build, and Domain.resolvedAddress takes that
 // row's addr.
+//
+// A record is copied to at most MAX_FOLLOWERS names (src/lib/followers.ts). A name past
+// that has an empty snapshot; /v1/resolve reads the record itself and is not affected.
 import type { handlerContext } from "./helpers";
 import { ROOT_NODE, setDomain, upsertAccount, upsertResolver } from "./helpers";
+import { follow, followers, recordKey, resolverKey } from "./followers";
 
 const isAddress20 = (v: string | undefined) => v !== undefined && /^0x[0-9a-fA-F]{40}$/.test(v);
 // ENSIP-19 default EVM coin type (1 << 31).
@@ -44,12 +48,15 @@ export async function refreshLegacyResolverSnapshot(
   // The record PermissionedResolver._record() picks (projectEffectiveRecord).
   const own = await context.V2_record_link.get(`${chainId}-${resolver}-${node}`);
   const fallback = node === ROOT_NODE ? undefined : await context.V2_record_link.get(`${chainId}-${resolver}-${ROOT_NODE}`);
+  const followsDefault = node !== ROOT_NODE && (await follow(context, resolverKey(chainId, resolver), node));
   if (!own && !fallback) {
     // Node-keyed resolver: its own events keep the row; carry its addr over.
     if (domain.resolvedAddress_id !== legacy.addr_id) setDomain(context, { ...domain, resolvedAddress_id: legacy.addr_id });
     return;
   }
-  const effective = linksRecord(own) ? own : linksRecord(fallback) ? fallback : undefined;
+  const effective = linksRecord(own)
+    ? (await follow(context, recordKey(own!.record_id), node)) ? own : undefined
+    : linksRecord(fallback) && followsDefault ? fallback : undefined;
   const record = effective ? await context.V2_record.get(effective.record_id) : undefined;
   if (!record) {
     context.Subgraph_resolver.set({ ...legacy, addr_id: undefined, contentHash: undefined, texts: undefined, coinTypes: undefined });
@@ -71,9 +78,9 @@ export async function refreshLegacyResolverSnapshot(
 
 /**
  * The resolver's default record changed (relinked, unlinked or updated): refresh every
- * ENSv2 name pointed at the resolver that has no record of its own
- * (refreshDefaultRecordConsumers). The names are found by their resolver, so a name that
- * selected the resolver before it was deployed is included (v2.3.4).
+ * name pointed at the resolver that has no record of its own
+ * (refreshDefaultRecordConsumers). A name follows the resolver from the moment it selects
+ * it, so one that did before the resolver was deployed is included (v2.3.4).
  */
 export async function refreshDefaultRecordConsumers(
   context: handlerContext,
@@ -81,13 +88,20 @@ export async function refreshDefaultRecordConsumers(
   resolverAddress: string,
 ): Promise<void> {
   const resolver = resolverAddress.toLowerCase();
-  const prefix = `${chainId}-`;
-  const names = (await context.V2_domain.getWhere({ resolver: { _eq: resolver } }))
-    .filter((d) => d.registry_id.startsWith(prefix) && d.node && d.node !== ROOT_NODE);
-  for (const name of names) {
-    if (linksRecord(await context.V2_record_link.get(`${chainId}-${resolver}-${name.node}`))) continue;
-    await refreshLegacyResolverSnapshot(context, chainId, resolver, name.node!);
+  for (const node of await followers(context, resolverKey(chainId, resolver))) {
+    if (linksRecord(await context.V2_record_link.get(`${chainId}-${resolver}-${node}`))) continue;
+    await refreshLegacyResolverSnapshot(context, chainId, resolver, node);
   }
+}
+
+/** The active links to a record, for the names that follow it, sorted by link id. */
+export async function followingLinks(context: handlerContext, record: { id: string; resolver_id: string }) {
+  const nodes = await followers(context, recordKey(record.id));
+  const links = await Promise.all(nodes.map((node) => context.V2_record_link.get(`${record.resolver_id}-${node}`)));
+  return links
+    .filter((l) => l !== undefined && l.active && l.record_id === record.id)
+    .map((l) => l!)
+    .sort((a, b) => (a.id < b.id ? -1 : 1));
 }
 
 /** Refresh every node a record is linked to (projectRecordToActiveMemberships). */
@@ -95,11 +109,12 @@ export async function refreshRecordSnapshots(
   context: handlerContext,
   chainId: number,
   resolverAddress: string,
-  recordId: string,
+  record: { id: string; resolver_id: string },
 ): Promise<void> {
-  const links = (await context.V2_record_link.getWhere({ record_id: { _eq: recordId } })).filter((l) => l.active);
-  for (const link of links) {
+  for (const link of await followingLinks(context, record)) {
     await refreshLegacyResolverSnapshot(context, chainId, resolverAddress, link.node);
-    if (link.node === ROOT_NODE) await refreshDefaultRecordConsumers(context, chainId, resolverAddress);
   }
+  // Read from the root link itself, which may come after the record's first followers.
+  const root = await context.V2_record_link.get(`${record.resolver_id}-${ROOT_NODE}`);
+  if (root?.active && root.record_id === record.id) await refreshDefaultRecordConsumers(context, chainId, resolverAddress);
 }

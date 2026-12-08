@@ -9,7 +9,7 @@ The indexer separates seeing a contract from trusting it.
 - **Seeing.** Events unique to ENSv2 are matched on any address, from the ENSv2 start block, on the chains with an ENSv2 deployment. Nothing is lost when a registry or resolver is used before anything links to it.
 - **Trusting.** `v2_registry.proven` is true only for the root and `.eth` registries, and for a registry linked from a domain in a proven registry. Only proven registries get names. A contract that emits ENSv2 events without being linked keeps its rows, but they have no name and no node. If a link is removed, the names below it are cleared.
 
-A registry may claim a parent with `ParentUpdated`. The claim decides between real links when there are several. It never creates one.
+A registry may claim a parent with `ParentUpdated`. The claim decides between real links when there are several. It never creates one. Without a claim, a registry keeps the link it has for as long as that link is live, so nobody can take over its names by pointing their own name at it.
 
 ## Names
 

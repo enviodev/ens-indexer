@@ -1,5 +1,6 @@
 import { indexer } from "envio";
 import type { handlerContext } from "../lib/helpers";
+import { knownLabel } from "../lib/labels";
 
 import { keccak256, encodePacked } from "viem";
 
@@ -92,7 +93,8 @@ indexer.onEvent(
   } else {
     // Create new domain
     const parent = await context.Subgraph_domain.get(parentNode);
-    const label = encodeLabelHash(labelHash);
+    const labelName = knownLabel(labelHash);
+    const label = labelName ?? encodeLabelHash(labelHash);
     const name =
       indexableOrUndefined(
         parent?.name ? `${label}.${parent.name}` : label,
@@ -101,7 +103,7 @@ indexer.onEvent(
     setDomain(context, {
       id: node,
       name,
-      labelName: undefined,
+      labelName,
       labelhash: labelHash,
       parent_id: parentNode,
       subdomainCount: 0,

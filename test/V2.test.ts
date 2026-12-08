@@ -1,11 +1,11 @@
 import { readFileSync } from "node:fs";
 import { describe, it, expect } from "vitest";
 import { createTestIndexer } from "envio";
-import { decodeEventLog, keccak256, namehash, parseAbi, toBytes } from "viem";
+import { decodeEventLog, keccak256, namehash, parseAbi, stringToBytes, toBytes } from "viem";
 import {
   makeV2DomainId,
   makeV2RegistryId,
-  pickCanonicalEdge,
+  MAX_REGISTRY_PUSHES,
   propagateV2Registry,
   storageIdOf,
   type V2Domain,
@@ -148,7 +148,8 @@ describe("names do not depend on event order", () => {
     const parentRow = await indexer.V2_registry.getOrThrow(makeV2RegistryId(CHAIN, parent));
     expect(parentRow.proven).toBe(false);
     expect(parentRow.claimedLabel).toBe("croquis-app");
-    expect(parentRow.claimMatchesLink).toBe(false);
+    // The parent does link to it; that parent is what never reaches the root.
+    expect(parentRow.claimMatchesLink).toBe(true);
     const childRow = await indexer.V2_registry.getOrThrow(makeV2RegistryId(CHAIN, child));
     expect(childRow.proven).toBe(false);
     expect(childRow.name).toBeUndefined();
@@ -164,6 +165,7 @@ describe("names do not depend on event order", () => {
 function fakeContext() {
   const tables: Record<string, Map<string, any>> = {
     V2_registry: new Map(), V2_domain: new Map(), V2_registry_edge: new Map(), V2_resolver: new Map(),
+    Internal_v2_registry_push: new Map(),
   };
   const ops = (name: string) => ({
     get: async (id: string) => tables[name]!.get(id),
@@ -178,6 +180,7 @@ function fakeContext() {
     V2_domain: ops("V2_domain"),
     V2_registry_edge: ops("V2_registry_edge"),
     V2_resolver: ops("V2_resolver"),
+    Internal_v2_registry_push: ops("Internal_v2_registry_push"),
     log: { warn: () => undefined },
   } as any;
   return { context, tables };
@@ -219,7 +222,7 @@ async function runPropagation() {
   context.V2_domain.set(inGrandchild);
 
   const edge = (parentDomainId: string, childAddress: string): V2Edge => ({
-    id: `${parentDomainId}-${childAddress}`, chainId: 1, parentDomain_id: parentDomainId,
+    id: `${parentDomainId}-${makeV2RegistryId(1, childAddress)}`, chainId: 1, parentDomain_id: parentDomainId,
     childRegistry_id: makeV2RegistryId(1, childAddress), active: true, linkedBlock: 5,
     linkedTimestamp: 0n, unlinkedBlock: undefined, sender: undefined,
   } as V2Edge);
@@ -234,7 +237,7 @@ async function runPropagation() {
   expect(tables.V2_domain!.get(inGrandchild.id).name).toBe("leaf.sub.parent.eth");
 
   // Removing the top link takes the whole subtree's names with it.
-  context.V2_registry_edge.set({ ...tables.V2_registry_edge!.get(`${parentDomain.id}-${child}`), active: false });
+  context.V2_registry_edge.set({ ...tables.V2_registry_edge!.get(`${parentDomain.id}-${makeV2RegistryId(1, child)}`), active: false });
   await propagateV2Registry(context, 1, child);
   expect(tables.V2_registry!.get(makeV2RegistryId(1, child)).proven).toBe(false);
   expect(tables.V2_domain!.get(inGrandchild.id).name).toBeUndefined();
@@ -253,7 +256,7 @@ describe("registry graph edge cases", () => {
     context.V2_domain.set(self);
     for (const parentId of [top.id, self.id]) {
       context.V2_registry_edge.set({
-        id: `${parentId}-${loop}`, chainId: 1, parentDomain_id: parentId, childRegistry_id: makeV2RegistryId(1, loop),
+        id: `${parentId}-${makeV2RegistryId(1, loop)}`, chainId: 1, parentDomain_id: parentId, childRegistry_id: makeV2RegistryId(1, loop),
         active: true, linkedBlock: parentId === top.id ? 5 : 6, linkedTimestamp: 0n, unlinkedBlock: undefined, sender: undefined,
       } as V2Edge);
     }
@@ -272,7 +275,7 @@ describe("registry graph edge cases", () => {
     context.V2_domain.set(top);
     context.V2_domain.set(self);
     const edge = (parentId: string, linkedBlock: number, active = true) => context.V2_registry_edge.set({
-      id: `${parentId}-${loop}`, chainId: 1, parentDomain_id: parentId, childRegistry_id: makeV2RegistryId(1, loop),
+      id: `${parentId}-${makeV2RegistryId(1, loop)}`, chainId: 1, parentDomain_id: parentId, childRegistry_id: makeV2RegistryId(1, loop),
       active, linkedBlock, linkedTimestamp: 0n, unlinkedBlock: undefined, sender: undefined,
     } as V2Edge);
     edge(top.id, 5);
@@ -302,7 +305,7 @@ describe("registry graph edge cases", () => {
     const b = domainRow(r2, 3n << 40n, "b", { subregistry: r1 });
     for (const d of [top, a, b]) context.V2_domain.set(d);
     const edge = (parentId: string, child: string, linkedBlock: number, active = true) => context.V2_registry_edge.set({
-      id: `${parentId}-${child}`, chainId: 1, parentDomain_id: parentId, childRegistry_id: makeV2RegistryId(1, child),
+      id: `${parentId}-${makeV2RegistryId(1, child)}`, chainId: 1, parentDomain_id: parentId, childRegistry_id: makeV2RegistryId(1, child),
       active, linkedBlock, linkedTimestamp: 0n, unlinkedBlock: undefined, sender: undefined,
     } as V2Edge);
     edge(top.id, r1, 5);
@@ -318,62 +321,123 @@ describe("registry graph edge cases", () => {
     for (const d of [a, b]) expect(tables.V2_domain!.get(d.id).name).toBeUndefined();
   });
 
-  it("renames a registry whose canonical parent is renamed later in the same pass", async () => {
-    // A links B (via a.b) and C (via a.c); C links B (via c.x), the newest link, so
-    // B is named under C. Renaming A visits B before C.
+  // Registries r[0..n], each with the given domains; the seed's domains link to r[0].
+  const ETH = "0xf60aba43e1f7f3dab1186ff03b561401c9df85e2";
+  const addr = (n: number) => `0x${n.toString(16).padStart(40, "0")}`;
+  function graph() {
     const { context, tables } = fakeContext();
-    const seed = "0xf60aba43e1f7f3dab1186ff03b561401c9df85e2";
-    const [A, B, C] = ["0x00000000000000000000000000000000000000a0", "0x00000000000000000000000000000000000000b0", "0x00000000000000000000000000000000000000c0"];
-    context.V2_registry.set(registryRow(seed, { kind: "eth", proven: true, node: ETH_NODE, name: "eth" }));
-    for (const r of [A, B, C]) context.V2_registry.set(registryRow(r));
-    const old = domainRow(seed, 1n << 40n, "old", { node: namehash("old.eth"), name: "old.eth", subregistry: A });
-    const ab = domainRow(A, 2n << 40n, "b", { subregistry: B });
-    const ac = domainRow(A, 3n << 40n, "c", { subregistry: C });
-    const cx = domainRow(C, 4n << 40n, "x", { subregistry: B });
-    for (const d of [old, ab, ac, cx]) context.V2_domain.set(d);
-    const edge = (parentId: string, child: string, linkedBlock: number) => context.V2_registry_edge.set({
-      id: `${parentId}-${child}`, chainId: 1, parentDomain_id: parentId, childRegistry_id: makeV2RegistryId(1, child),
-      active: true, linkedBlock, linkedTimestamp: 0n, unlinkedBlock: undefined, sender: undefined,
-    } as V2Edge);
-    edge(old.id, A, 1);
-    edge(ab.id, B, 2);
-    edge(ac.id, C, 3);
-    edge(cx.id, B, 4);
-    const nameOf = (r: string) => tables.V2_registry!.get(makeV2RegistryId(1, r)).name;
-    await propagateV2Registry(context, 1, A);
-    expect(nameOf(C)).toBe("c.old.eth");
-    expect(nameOf(B)).toBe("x.c.old.eth");
-    // A moves under a new name.
-    const moved = domainRow(seed, 5n << 40n, "moved", { node: namehash("moved.eth"), name: "moved.eth", subregistry: A });
-    context.V2_domain.set(moved);
-    edge(moved.id, A, 5);
-    await propagateV2Registry(context, 1, A);
-    expect(nameOf(A)).toBe("moved.eth");
-    expect(nameOf(B)).toBe("x.c.moved.eth");
-  });
-
-  it("prefers the link a registry claims, but only among real links", () => {
-    const registry = registryRow("0xc1", { claimedParent: "0xa2", claimedLabel: "two" });
-    const mk = (addr: string, label: string, block: number) => ({
-      edge: { id: addr, linkedBlock: block } as V2Edge,
-      parentRegistry: registryRow(addr, { proven: true }),
-      parentDomain: domainRow(addr, 1n << 40n, label),
-    });
-    const newest = mk("0xa1", "one", 9);
-    const claimed = mk("0xa2", "two", 3);
-    expect(pickCanonicalEdge(registry, [newest, claimed])?.parentRegistry.address).toBe("0xa2");
-    const noClaimMatch = registryRow("0xc1", { claimedParent: "0xff", claimedLabel: "x" });
-    expect(pickCanonicalEdge(noClaimMatch, [newest, claimed])?.parentRegistry.address).toBe("0xa1");
-  });
-
-  it("ignores links from unproven parents when picking a name", () => {
-    const registry = registryRow("0xc1");
-    const unproven = {
-      edge: { id: "u", linkedBlock: 9 } as V2Edge,
-      parentRegistry: registryRow("0xa1", { proven: false }),
-      parentDomain: domainRow("0xa1", 1n << 40n, "x"),
+    let token = 1n;
+    context.V2_registry.set(registryRow(ETH, { kind: "eth", proven: true, node: ETH_NODE, name: "eth" }));
+    const domain = (registry: string, label: string, over: Partial<V2Domain> = {}) => {
+      const top = registry === ETH ? { node: namehash(`${label}.eth`), name: `${label}.eth` } : {};
+      const labelhash = keccak256(stringToBytes(label));
+      const row = domainRow(registry, BigInt(labelhash), label, { labelhash, ...top, ...over });
+      context.V2_domain.set(row);
+      return row;
     };
-    expect(pickCanonicalEdge(registry, [unproven])).toBeUndefined();
+    const link = (parent: V2Domain, child: string, linkedBlock = Number(token++), active = true) => {
+      context.V2_domain.set({ ...tables.V2_domain!.get(parent.id), subregistry: active ? child : undefined });
+      context.V2_registry_edge.set({
+        id: `${parent.id}-${makeV2RegistryId(1, child)}`, chainId: 1, parentDomain_id: parent.id, childRegistry_id: makeV2RegistryId(1, child),
+        active, linkedBlock, linkedTimestamp: 0n, unlinkedBlock: undefined, sender: undefined,
+      } as V2Edge);
+    };
+    const registry = (address: string, over: Partial<V2Registry> = {}) => context.V2_registry.set(registryRow(address, over));
+    const nameOf = (r: string) => tables.V2_registry!.get(makeV2RegistryId(1, r)).name;
+    return { context, tables, domain, link, registry, nameOf };
+  }
+
+  it("renames everything below a registry that moves to another name", async () => {
+    const g = graph();
+    const [A, B, C] = [addr(0xa0), addr(0xb0), addr(0xc0)];
+    for (const r of [A, B, C]) g.registry(r);
+    const old = g.domain(ETH, "old");
+    g.link(old, A);
+    g.link(g.domain(A, "b"), B);
+    g.link(g.domain(A, "c"), C);
+    g.link(g.domain(C, "x"), B); // a second link to B
+    await propagateV2Registry(g.context, 1, A);
+    expect([A, B, C].map(g.nameOf)).toEqual(["old.eth", "b.old.eth", "c.old.eth"]);
+    const moved = g.domain(ETH, "moved");
+    g.link(old, A, 1, false);
+    await propagateV2Registry(g.context, 1, A, null);
+    g.link(moved, A);
+    await propagateV2Registry(g.context, 1, A, moved.id);
+    expect([A, B, C].map(g.nameOf)).toEqual(["moved.eth", "b.moved.eth", "c.moved.eth"]);
+  });
+
+  it("keeps a registry's name when another name points at it, unless the registry claims that one", async () => {
+    const g = graph();
+    const R = addr(0xa0);
+    g.registry(R);
+    const mine = g.domain(ETH, "mine");
+    const theirs = g.domain(ETH, "theirs");
+    g.link(mine, R);
+    await propagateV2Registry(g.context, 1, R, mine.id);
+    g.link(theirs, R);
+    await propagateV2Registry(g.context, 1, R, theirs.id);
+    expect(g.nameOf(R)).toBe("mine.eth");
+    const claim = (claimedLabel: string) => g.context.V2_registry.set({ ...g.tables.V2_registry!.get(makeV2RegistryId(1, R)), claimedParent: ETH, claimedLabel });
+    claim("theirs");
+    await propagateV2Registry(g.context, 1, R, null);
+    expect(g.nameOf(R)).toBe("theirs.eth");
+    // A claim without a link proves nothing: the registry keeps the link it has.
+    claim("nolink");
+    await propagateV2Registry(g.context, 1, R, null);
+    expect(g.nameOf(R)).toBe("theirs.eth");
+    expect(g.tables.V2_registry!.get(makeV2RegistryId(1, R)).claimMatchesLink).toBe(false);
+    // Losing it falls back to the other live link.
+    g.link(theirs, R, 9, false);
+    await propagateV2Registry(g.context, 1, R, null);
+    expect(g.nameOf(R)).toBe("mine.eth");
+  });
+
+  it("ignores links from unproven parents", async () => {
+    const g = graph();
+    g.registry(addr(0xa0));
+    g.registry(addr(0xb0));
+    g.link(g.domain(addr(0xa0), "x"), addr(0xb0));
+    await propagateV2Registry(g.context, 1, addr(0xb0));
+    expect(g.nameOf(addr(0xb0))).toBeUndefined();
+  });
+
+  it("names a ladder of doubly linked registries without visiting every path", async () => {
+    // Each registry links the next one from two names: 2^40 paths to the last.
+    const g = graph();
+    const top = g.domain(ETH, "top");
+    g.link(top, addr(1));
+    for (let i = 1; i <= 40; i++) {
+      g.registry(addr(i));
+      if (i < 40) for (const l of ["a", "b"]) g.link(g.domain(addr(i), l), addr(i + 1));
+    }
+    let reads = 0;
+    const get = g.context.V2_registry.get;
+    g.context.V2_registry.get = (id: string) => (reads++, get(id));
+    await propagateV2Registry(g.context, 1, addr(1), top.id);
+    expect(g.nameOf(addr(40))).toBe(`${"a.".repeat(39)}top.eth`);
+    expect(reads).toBeLessThan(10_000);
+  });
+
+  it("drops a registry's names for good once it was renamed too often", async () => {
+    const g = graph();
+    const R = addr(0xa0);
+    g.registry(R);
+    const top = g.domain(ETH, "top");
+    const sub = g.domain(R, "sub");
+    let writes = 0;
+    const set = g.context.V2_domain.set;
+    const toggle = async (on: boolean) => {
+      g.link(top, R, 1, on);
+      g.context.V2_domain.set = (row: any) => (writes++, set(row));
+      await propagateV2Registry(g.context, 1, R, on ? top.id : null);
+      g.context.V2_domain.set = set;
+    };
+    await toggle(true);
+    expect(g.tables.V2_domain!.get(sub.id).name).toBe("sub.top.eth");
+    for (let i = 0; i < 500; i++) await toggle(i % 2 === 1);
+    expect(g.nameOf(R)).toBeUndefined();
+    expect(g.tables.V2_domain!.get(sub.id).name).toBeUndefined();
+    expect(writes).toBeLessThanOrEqual(MAX_REGISTRY_PUSHES + 1);
   });
 });
 
@@ -855,7 +919,12 @@ describe("name_event", () => {
       "0x1a93e5a3133fe2125f58ce80c5c1baa2e4c9dd0049f9f64e84b1b20d98c22e08",
     ];
     const indexer = createTestIndexer();
-    for (const node of nodes) {
+    const follower = (id: string, index: number, node?: string) =>
+      indexer.Internal_v2_follower.set({ id: `record/${CHAIN}-${resolver}-1${id}`, chainId: CHAIN, node, index } as any);
+    follower("", nodes.length);
+    for (const [i, node] of nodes.entries()) {
+      follower(`/${i}`, i, node);
+      follower(`/${node}`, i, node);
       indexer.V2_record_link.set({
         id: `${CHAIN}-${resolver}-${node}`, chainId: CHAIN, resolver_id: `${CHAIN}-${resolver}`,
         record_id: `${CHAIN}-${resolver}-1`, node, name: undefined, active: true, updatedBlock: 11997000,
@@ -913,5 +982,36 @@ describe("EACRolesChanged", () => {
     const account = `0x${eac.topics[2].slice(26)}`;
     const row = await indexer.V2_permission.getOrThrow(`${CHAIN}-${ROOT_REGISTRY}-${resource}-${account}`);
     expect(row.roles).toBe(BigInt(`0x${eac.data.slice(66, 130)}`));
+  });
+});
+
+// ─── Oversized strings ───────────────────────────────────────────────────────
+
+describe("strings too long for a Postgres index", () => {
+  // Any contract can emit these events. A key or label goes into a row id or an index,
+  // and Postgres refuses an index row over about 2.7 KB, which would stop the indexer.
+  const long = Array.from({ length: 400 }, (_, i) => keccak256(stringToBytes(String(i))).slice(2)).join("");
+
+  it("never reach a row id or an indexed column (simulated, Sepolia)", async () => {
+    const attacker = "0x5900000000000000000000000000000000000e0b";
+    const sender = "0x00000000000000000000000000000000000b0b07";
+    const node = namehash("victim.eth");
+    const at = (logIndex: number) => ({ block: { number: 12_000_900, timestamp: 1_790_000_000 }, logIndex });
+    const labelHash = keccak256(stringToBytes(long));
+    const indexer = createTestIndexer();
+    await indexer.process({ chains: { [CHAIN]: { simulate: [
+      { contract: "V2Resolver", event: "TextUpdated", srcAddress: attacker, ...at(1), params: { recordId: 1n, keyHash: long, key: long, value: "x" } },
+      { contract: "V2Resolver", event: "DataUpdated", srcAddress: attacker, ...at(2), params: { recordId: 1n, keyHash: long, key: long, value: "0x01" } },
+      { contract: "Resolver", event: "TextChanged", srcAddress: attacker, ...at(3), params: { node, indexedKey: long, key: long, value: "x" } },
+      { contract: "V2NodeResolver", event: "TextChanged", srcAddress: attacker, ...at(4), params: { node, indexedKey: long, key: long, value: "x" } },
+      { contract: "V2Registry", event: "LabelRegistered", srcAddress: ETH_REGISTRY, ...at(5),
+        params: { tokenId: BigInt(labelHash), labelHash, label: long, owner: sender, expiry: 9_999_999_999n, sender } },
+    ] as any } } });
+    for (const table of ["V2_record_text", "V2_record_data", "Resolver_text_record", "V2_node_text"] as const) {
+      expect(await (indexer as any)[table].getAll(), table).toEqual([]);
+    }
+    const domain = await indexer.V2_domain.getOrThrow(makeV2DomainId(CHAIN, ETH_REGISTRY, BigInt(labelHash)));
+    expect(domain.label).toBeUndefined();
+    expect(domain.name).toBe(`[${labelHash.slice(2)}].eth`);
   });
 });

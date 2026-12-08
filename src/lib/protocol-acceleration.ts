@@ -118,6 +118,7 @@ export function interpretAddressRecordValue(value: string): string | null {
 export function interpretTextRecordKey(key: string): string | null {
   if (hasNullByte(key)) return null;
   if (key === "") return null;
+  if (!isIndexable(key)) return null; // part of the row id: Postgres refuses an oversized one
   return key;
 }
 

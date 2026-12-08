@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { createTestIndexer } from "envio";
-import { THREEDNS_RESOLVER } from "../src/lib/helpers";
+import { ROOT_NODE, THREEDNS_RESOLVER } from "../src/lib/helpers";
 
 // ─── ThreeDNS Tests ─────────────────────────────────────────────────────────
 // Tests for ThreeDNSToken event handlers using real on-chain data
@@ -88,7 +88,7 @@ describe("ThreeDNS (Optimism + Base)", () => {
       );
       for (const d of domainsWithLabels) {
         expect(d.labelName).toBeTruthy();
-        if (d.name) {
+        if (d.name && d.parent_id !== ROOT_NODE) {
           expect(d.name).toContain(".");
         }
       }

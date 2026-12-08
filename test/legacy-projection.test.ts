@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { createTestIndexer } from "envio";
 import { keccak256, namehash, toBytes } from "viem";
+import { MAX_FOLLOWERS } from "../src/lib/followers";
 
 // ENSv2 projection into the legacy subgraph_* tables, as the ENS subgraph does it
 // (ens-subgraph 16846b1 src/ensv2Domain.ts, src/legacyGovernance.ts). Real mainnet blocks.
@@ -299,5 +300,42 @@ describe("ENSv2 resolver records in the legacy Resolver row", () => {
     expect(await addr("plainname")).toBeUndefined();
     expect(await addr("ownrecord")).toBeUndefined();
     expect((await row("plainname")).texts).toBeUndefined();
+  }, 120_000);
+
+  it("copies a record to its first 100 names only, and an update costs no more than that (simulated, Sepolia)", async () => {
+    const CHAIN = 11155111;
+    const ETH_REGISTRY = "0xd4ebcbbdf463c9c45784603db0ddd499bc44a8b4";
+    const resolver = "0x5900000000000000000000000000000000000e0a";
+    const owner = "0x00000000000000000000000000000000000b0b06";
+    const a = "0x00000000000000000000000000000000000000a1";
+    const b = "0x00000000000000000000000000000000000000b2";
+    const labels = Array.from({ length: MAX_FOLLOWERS + 5 }, (_, i) => `name${i}`);
+    const at = (n: number, logIndex: number) => ({ block: { number: n, timestamp: 1_790_000_000 + n }, logIndex });
+    const set = (n: number, value: string) => ({ contract: "V2Resolver", event: "AddressUpdated", srcAddress: resolver, ...at(n, 1), params: { recordId: 1n, coinType: 60n, addressBytes: value } });
+    const indexer = createTestIndexer();
+    const run = (items: any[]) => indexer.process({ chains: { [CHAIN]: { simulate: items } } });
+    const addr = async (l: string) => (await indexer.Subgraph_domain.getOrThrow(namehash(`${l}.eth`))).resolvedAddress_id;
+    await run([
+      set(12_000_800, a),
+      ...labels.flatMap((l, i) => {
+        const tokenId = BigInt(keccak256(toBytes(l)));
+        return [
+          { contract: "V2Registry", event: "LabelRegistered", srcAddress: ETH_REGISTRY, ...at(12_000_801, 3 * i + 1),
+            params: { tokenId, labelHash: keccak256(toBytes(l)), label: l, owner, expiry: 9_999_999_999n, sender: owner } },
+          { contract: "V2Registry", event: "ResolverUpdated", srcAddress: ETH_REGISTRY, ...at(12_000_801, 3 * i + 2), params: { tokenId, resolver, sender: owner } },
+          { contract: "V2Resolver", event: "Linked", srcAddress: resolver, ...at(12_000_801, 3 * i + 3), params: { recordId: 1n, node: namehash(`${l}.eth`), name: "0x00" } },
+        ];
+      }),
+    ]);
+    expect(await addr("name0")).toBe(a);
+    expect(await addr(labels[MAX_FOLLOWERS - 1]!)).toBe(a);
+    // Past the limit a name has no copy, so it can never show an old one.
+    expect(await addr(labels[MAX_FOLLOWERS]!)).toBeUndefined();
+    await run([set(12_000_802, b)]);
+    expect(await addr("name0")).toBe(b);
+    expect(await addr(labels[MAX_FOLLOWERS - 1]!)).toBe(b);
+    expect(await addr(labels[MAX_FOLLOWERS]!)).toBeUndefined();
+    const changes = await indexer.Name_event.getWhere({ blockNumber: { _eq: 12_000_802 } });
+    expect(changes.length).toBe(MAX_FOLLOWERS);
   }, 120_000);
 });

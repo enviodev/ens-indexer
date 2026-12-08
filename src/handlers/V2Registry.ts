@@ -1,6 +1,6 @@
 import { indexer } from "envio";
 import type { handlerContext } from "../lib/helpers";
-import { ZERO_ADDRESS, hasNullByte, stripNullBytes } from "../lib/helpers";
+import { ZERO_ADDRESS, hasNullByte, indexableOrUndefined, stripNullBytes } from "../lib/helpers";
 import { isBatchRegistrar, isMigrationController, onV2Chains, seedKind } from "../lib/v2-deployments";
 import { emitNameEvent } from "../lib/name-events";
 import { syncLegacyProjection } from "../lib/legacy-projection";
@@ -119,7 +119,8 @@ async function handleLabel(
   owner: string | undefined,
 ): Promise<void> {
   const { tokenId, labelHash, expiry, sender } = event.params;
-  const label = hasNullByte(event.params.label) ? stripNullBytes(event.params.label) : event.params.label;
+  // The label is indexed: an oversized one (no real registry accepts it) counts as unknown.
+  const label = indexableOrUndefined(hasNullByte(event.params.label) ? stripNullBytes(event.params.label) : event.params.label);
   const registry = await ensureV2Registry(context, event.chainId, event.srcAddress);
   const existing = await loadOrCreateDomain(event, context, tokenId);
   const { name, node } = nameInRegistry(registry, label, labelHash);
@@ -273,7 +274,7 @@ indexer.onEvent({ contract: "V2Registry", event: "ParentUpdated", wildcard: true
     claimedParent: event.params.parent.toLowerCase(),
     claimedLabel: event.params.label,
   });
-  await propagateV2Registry(context, event.chainId, event.srcAddress, 0, new Set(), event);
+  await propagateV2Registry(context, event.chainId, event.srcAddress, null, event);
 });
 
 // ─── Tokens ──────────────────────────────────────────────────────────────────

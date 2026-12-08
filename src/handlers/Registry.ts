@@ -1,12 +1,12 @@
 import { indexer } from "envio";
 import type { handlerContext } from "../lib/helpers";
+import { knownLabel } from "../lib/labels";
 
 import {
   makeSubdomainNode,
   ROOT_NODE,
   ZERO_ADDRESS,
   ETH_NODE,
-  KNOWN_LABELS,
   encodeLabelHash,
   indexableOrUndefined,
   namespaceForNewDomain,
@@ -149,10 +149,10 @@ async function handleNewOwner(
     // Look up the parent domain to construct the name
     const parent = await context.Subgraph_domain.get(parentNode);
 
-    // Construct the name from the parent's name + the label (known constant labels
-    // such as "eth", "reverse" and "addr" are healed; others stay encoded)
-    const knownLabel = KNOWN_LABELS[labelHash.toLowerCase()];
-    const label = knownLabel ?? encodeLabelHash(labelHash);
+    // Construct the name from the parent's name + the label. The event carries only the
+    // label's hash: its text comes from the label table, and an unknown one stays encoded.
+    const labelName = knownLabel(labelHash);
+    const label = labelName ?? encodeLabelHash(labelHash);
     const name =
       indexableOrUndefined(
         parent?.name ? `${label}.${parent.name}` : label,
@@ -161,7 +161,7 @@ async function handleNewOwner(
     setDomain(context, {
       id: node,
       name,
-      labelName: knownLabel,
+      labelName,
       labelhash: labelHash,
       parent_id: parentNode,
       subdomainCount: 0,

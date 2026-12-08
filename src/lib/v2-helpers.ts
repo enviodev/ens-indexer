@@ -1,4 +1,4 @@
-import { keccak256, concat } from "viem";
+import { keccak256, concat, stringToBytes } from "viem";
 import { retireMovedProjection, syncLegacyProjection } from "./legacy-projection";
 import type { Entity } from "envio";
 import {
@@ -6,6 +6,7 @@ import {
   ROOT_NODE,
   ZERO_ADDRESS,
   encodeLabelHash,
+  isIndexable,
   isInterpretableLabel,
   type handlerContext,
 } from "./helpers";
@@ -15,7 +16,7 @@ export type V2Registry = Entity<"V2_registry">;
 export type V2Domain = Entity<"V2_domain">;
 export type V2Edge = Entity<"V2_registry_edge">;
 
-// Guards the walk down the registry tree. Registries can link in cycles.
+// How deep below a seed a registry can be and still get names.
 export const MAX_REGISTRY_DEPTH = 64;
 
 const VERSION_MASK = 0xffffffffn;
@@ -45,9 +46,9 @@ export function childNode(parentNode: string, labelhash: string): string {
   return keccak256(concat([parentNode as `0x${string}`, labelhash as `0x${string}`]));
 }
 
-/** The label as it appears in a name. Uninterpretable labels stay encoded. */
+/** The label as it appears in a name. Uninterpretable and oversized labels stay encoded. */
 export function displayLabel(label: string | undefined, labelhash: string): string {
-  return label !== undefined && isInterpretableLabel(label) ? label : encodeLabelHash(labelhash);
+  return label !== undefined && isInterpretableLabel(label) && isIndexable(label) ? label : encodeLabelHash(labelhash);
 }
 
 export function joinName(label: string, parentName: string): string {
@@ -117,10 +118,11 @@ export function nameInRegistry(
   if (!registry.proven || registry.node === undefined || registry.name === undefined) {
     return { name: undefined, node: undefined };
   }
-  return {
-    name: joinName(displayLabel(label, labelhash), registry.name),
-    node: childNode(registry.node, labelhash),
-  };
+  // The name is indexed, and every name below repeats it. One over the limit (a DNS name
+  // has at most 255 bytes) gets no name and no node, and so neither does anything below.
+  const name = joinName(displayLabel(label, labelhash), registry.name);
+  if (!isIndexable(name)) return { name: undefined, node: undefined };
+  return { name, node: childNode(registry.node, labelhash) };
 }
 
 /** Ensure the resolver row exists; mark it proven when a proven registry links to it. */
@@ -155,61 +157,100 @@ export async function ensureV2Resolver(
   });
 }
 
-/**
- * Pick the link that names a registry. The registry's own ParentUpdated claim
- * breaks ties, but only among links that really exist: a claim alone proves
- * nothing. Otherwise the newest proven link wins.
- */
-export function pickCanonicalEdge(
-  registry: V2Registry,
-  candidates: readonly { edge: V2Edge; parentRegistry: V2Registry; parentDomain: V2Domain }[],
-): { edge: V2Edge; parentRegistry: V2Registry; parentDomain: V2Domain } | undefined {
-  const proven = candidates.filter(
-    (c) => c.parentRegistry.proven && c.parentDomain.status !== "UNREGISTERED",
+type Link = { edge: V2Edge; parentRegistry: V2Registry; parentDomain: V2Domain };
+
+// How often a registry's names can be rewritten over its life. Any contract can emit
+// registry events, and one link event rewrites every name below it, so without a limit
+// a link switched on and off repeats that work for the price of one event. Past the
+// limit the registry keeps its rows but loses its names for good.
+export const MAX_REGISTRY_PUSHES = 64;
+
+/** The domain a registry claims as its parent (ParentUpdated). */
+function claimedDomainId(chainId: number, registry: V2Registry): string | undefined {
+  const { claimedParent, claimedLabel } = registry;
+  if (!claimedParent || !claimedLabel || !isIndexable(claimedLabel)) return undefined;
+  return makeV2DomainId(chainId, claimedParent, BigInt(keccak256(stringToBytes(claimedLabel))));
+}
+
+/** The link from a domain to a registry, if it exists and is active. */
+async function activeLink(context: handlerContext, registryId: string, parentDomainId: string): Promise<Link | undefined> {
+  const edge = await context.V2_registry_edge.get(`${parentDomainId}-${registryId}`);
+  if (!edge?.active) return undefined;
+  const parentDomain = await context.V2_domain.get(parentDomainId);
+  const parentRegistry = parentDomain && (await context.V2_registry.get(parentDomain.registry_id));
+  return parentDomain && parentRegistry ? { edge, parentRegistry, parentDomain } : undefined;
+}
+
+/** Whether a link can name the registry: its parent is live, named and reaches a seed. */
+async function namesRegistry(context: handlerContext, chainId: number, registryId: string, link: Link | undefined): Promise<boolean> {
+  return (
+    link !== undefined &&
+    link.parentRegistry.proven &&
+    link.parentDomain.status !== "UNREGISTERED" &&
+    link.parentDomain.node !== undefined &&
+    link.parentDomain.name !== undefined &&
+    (await reachesSeedWithout(context, chainId, link.parentRegistry, registryId))
   );
-  if (proven.length === 0) return undefined;
-  const claimed = proven.find(
-    (c) =>
-      registry.claimedParent !== undefined &&
-      c.parentRegistry.address === registry.claimedParent &&
-      registry.claimedLabel !== undefined &&
-      c.parentDomain.label === registry.claimedLabel,
-  );
-  if (claimed) return claimed;
-  return [...proven].sort(
-    (a, b) => b.edge.linkedBlock - a.edge.linkedBlock || (a.edge.id < b.edge.id ? -1 : 1),
-  )[0];
 }
 
 /**
- * Recompute a registry's proven status and name from its live links, then push
- * the result down to its domains and child registries.
+ * The link that names a registry. The link it claims with ParentUpdated wins, if that
+ * link really exists: a claim alone proves nothing. Otherwise the registry keeps the link
+ * it has, so nobody can take over its names by pointing their own name at it. Then comes
+ * the link that triggered the visit (`via`). The other links are read only when the
+ * registry lost the one it had, oldest first: a link becomes usable only through an event
+ * or a parent's rename, and both visit the registry with that link as `via`.
+ */
+async function pickLink(
+  context: handlerContext,
+  chainId: number,
+  registry: V2Registry,
+  via: string | null | undefined,
+  claimed: Link | undefined,
+): Promise<Link | undefined> {
+  if (claimed && (await namesRegistry(context, chainId, registry.id, claimed))) return claimed;
+  for (const parentDomainId of [registry.parentDomain_id, via]) {
+    if (!parentDomainId) continue;
+    const link = await activeLink(context, registry.id, parentDomainId);
+    if (await namesRegistry(context, chainId, registry.id, link)) return link;
+  }
+  if (!registry.proven && via !== undefined) return undefined;
+  const edges = (await context.V2_registry_edge.getWhere({ childRegistry_id: { _eq: registry.id } }))
+    .filter((e) => e.active)
+    .sort((a, b) => a.linkedBlock - b.linkedBlock || (a.id < b.id ? -1 : 1));
+  for (const edge of edges) {
+    const link = await activeLink(context, registry.id, edge.parentDomain_id);
+    if (await namesRegistry(context, chainId, registry.id, link)) return link;
+  }
+  return undefined;
+}
+
+/**
+ * Recompute a registry's proven status and name from its live links, then push the
+ * result down to its domains and child registries, breadth first.
  *
  * This is what makes names independent of event order: a label can be written
  * before its registry is linked, and it gets its name when the link arrives.
+ *
+ * `via` is the domain whose link changed. null: no link was added, so a registry with no
+ * name has none to find. Left out: unknown, read every link.
+ *
+ * The walk ends because every step down follows a rename, and a registry is renamed at
+ * most MAX_REGISTRY_PUSHES times.
  */
 export async function propagateV2Registry(
   context: handlerContext,
   chainId: number,
   registryAddress: string,
-  depth = 0,
-  seen: Set<string> = new Set(),
+  via?: string | null,
   at?: { block: { number: number; timestamp: number } },
 ): Promise<void> {
-  if (depth > MAX_REGISTRY_DEPTH) {
-    context.log.warn(`registry tree deeper than ${MAX_REGISTRY_DEPTH} at ${registryAddress}`);
-    return;
-  }
-  const id = makeV2RegistryId(chainId, registryAddress);
-  // `seen` holds the registries on the current path: a cycle stops here, but a
-  // registry reached again by another path is recomputed, since the parent it is
-  // named under may have been renamed in between.
-  if (seen.has(id)) return;
-  seen.add(id);
-  try {
-    await recomputeRegistry(context, chainId, id, depth, seen, at);
-  } finally {
-    seen.delete(id);
+  const queue: { id: string; via: string | null | undefined }[] = [{ id: makeV2RegistryId(chainId, registryAddress), via }];
+  for (let i = 0; i < queue.length; i++) {
+    const children = await recomputeRegistry(context, chainId, queue[i]!.id, queue[i]!.via, at);
+    // Writes are dropped during preload, so the walk would not see its own renames.
+    if (context.isPreload) return;
+    for (const [address, parentDomainId] of children) queue.push({ id: makeV2RegistryId(chainId, address), via: parentDomainId });
   }
 }
 
@@ -237,81 +278,46 @@ async function reachesSeedWithout(
   return false;
 }
 
+/** Returns the child registries to visit next, each with the domain that links it. */
 async function recomputeRegistry(
   context: handlerContext,
   chainId: number,
   id: string,
-  depth: number,
-  seen: Set<string>,
+  via: string | null | undefined,
   at: { block: { number: number; timestamp: number } } | undefined,
-): Promise<void> {
+): Promise<[string, string][]> {
   const registry = await context.V2_registry.get(id);
-  if (!registry) return;
+  if (!registry || seedKind(chainId, registry.address)) return [];
 
-  let next: Pick<V2Registry, "proven" | "node" | "name" | "parentDomain_id" | "claimMatchesLink">;
-  if (seedKind(chainId, registry.address)) {
-    next = {
-      proven: true,
-      node: registry.node,
-      name: registry.name,
-      parentDomain_id: registry.parentDomain_id,
-      claimMatchesLink: registry.claimMatchesLink,
-    };
-  } else {
-    const edges = await context.V2_registry_edge.getWhere({ childRegistry_id: { _eq: id } });
-    const candidates = [];
-    const rooted = [];
-    for (const edge of edges) {
-      if (!edge.active) continue;
-      const parentDomain = await context.V2_domain.get(edge.parentDomain_id);
-      if (!parentDomain) continue;
-      const parentRegistry = await context.V2_registry.get(parentDomain.registry_id);
-      if (!parentRegistry) continue;
-      candidates.push({ edge, parentRegistry, parentDomain });
-      if (await reachesSeedWithout(context, chainId, parentRegistry, id)) rooted.push({ edge, parentRegistry, parentDomain });
-    }
-    const chosen = pickCanonicalEdge(registry, rooted);
-    const claimMatchesLink =
-      registry.claimedParent === undefined
-        ? undefined
-        : candidates.some(
-            (c) =>
-              c.parentRegistry.address === registry.claimedParent &&
-              c.parentDomain.label === registry.claimedLabel,
-          );
-    if (chosen && chosen.parentDomain.node !== undefined && chosen.parentDomain.name !== undefined) {
-      next = {
-        proven: true,
-        node: chosen.parentDomain.node,
-        name: chosen.parentDomain.name,
-        parentDomain_id: chosen.parentDomain.id,
-        claimMatchesLink,
-      };
-    } else {
-      next = {
-        proven: false,
-        node: undefined,
-        name: undefined,
-        parentDomain_id: undefined,
-        claimMatchesLink,
-      };
-    }
-  }
-
+  const claimedId = claimedDomainId(chainId, registry);
+  const claimed = claimedId ? await activeLink(context, id, claimedId) : undefined;
+  const pushes = (await context.Internal_v2_registry_push.get(id))?.count ?? 0;
+  const link = pushes < MAX_REGISTRY_PUSHES ? await pickLink(context, chainId, registry, via, claimed) : undefined;
+  const updated: V2Registry = {
+    ...registry,
+    proven: link !== undefined,
+    node: link?.parentDomain.node,
+    name: link?.parentDomain.name,
+    parentDomain_id: link?.parentDomain.id,
+    claimMatchesLink: registry.claimedParent === undefined ? undefined : claimed !== undefined,
+  };
   const nameChanged =
-    next.proven !== registry.proven || next.node !== registry.node || next.name !== registry.name;
-  const updated: V2Registry = { ...registry, ...next };
+    updated.proven !== registry.proven || updated.node !== registry.node || updated.name !== registry.name;
   if (
     nameChanged ||
-    next.parentDomain_id !== registry.parentDomain_id ||
-    next.claimMatchesLink !== registry.claimMatchesLink
+    updated.parentDomain_id !== registry.parentDomain_id ||
+    updated.claimMatchesLink !== registry.claimMatchesLink
   ) {
     context.V2_registry.set(updated);
   }
-  if (!nameChanged) return;
+  if (!nameChanged) return [];
+  context.Internal_v2_registry_push.set({ id, count: pushes + 1 });
+  if (pushes === MAX_REGISTRY_PUSHES) context.log.warn(`registry ${id} was renamed ${pushes} times: its names are dropped`);
 
-  const domains = await context.V2_domain.getWhere({ registry_id: { _eq: id } });
-  for (const domain of domains) {
+  // Every domain first, then the children: a child linked from two of them is visited
+  // once both have their new name.
+  const children = new Map<string, string>();
+  for (const domain of await context.V2_domain.getWhere({ registry_id: { _eq: id } })) {
     const { name, node } = nameInRegistry(updated, domain.label, domain.labelhash);
     if (name !== domain.name || node !== domain.node) {
       const row = { ...domain, name, node };
@@ -327,10 +333,9 @@ async function recomputeRegistry(
         proven: true,
       });
     }
-    if (domain.subregistry) {
-      await propagateV2Registry(context, chainId, domain.subregistry, depth + 1, seen, at);
-    }
+    if (domain.subregistry) children.set(`${domain.subregistry} ${domain.id}`, domain.id);
   }
+  return [...children].map(([key, domainId]) => [key.split(" ")[0]!, domainId]);
 }
 
 /** Upsert the link from a domain to a child registry and re-derive the child. */
@@ -366,7 +371,7 @@ export async function setV2Edge(
       sender: meta.sender,
     });
   }
-  await propagateV2Registry(context, chainId, childAddress, 0, new Set(), { block: { number: meta.block, timestamp: meta.timestamp } });
+  await propagateV2Registry(context, chainId, childAddress, active ? parentDomainId : null, { block: { number: meta.block, timestamp: meta.timestamp } });
 }
 
 export { ROOT_NODE };

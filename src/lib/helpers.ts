@@ -53,9 +53,8 @@ export function setWrappedDomain(context: handlerContext, row: WrappedDomainRow)
   context.Subgraph_wrapped_domain.set({ ...row, expiryDate: clampLegacyExpiry(row.expiryDate) });
 }
 
-// Labels no event carries but every ENS consumer knows. The ENS subgraph learns
-// labels from graph-node's label table (ens.nameByHash); we heal only these constants
-// (keccak256 of the label text).
+// Labels no event carries but every ENS consumer knows (keccak256 of the label text).
+// Other such labels come from the label table (src/lib/labels.ts).
 export const KNOWN_LABELS: Record<string, string> = {
   "0x4f5b812789fc606be1b3b16908db13fc7a9adf7ca72641f84d75b47069d3d7f0": "eth",
   "0xdec08c9dbbdd0890e300eb5062089b2d4b1c40e3673bbccb5423f7b37dcf9a9c": "reverse",
@@ -386,6 +385,17 @@ export function bigintMax(a: bigint, b: bigint): bigint {
 
 export function uniq<T>(arr: readonly T[]): T[] {
   return [...new Set(arr)];
+}
+
+// Coin types or text keys a record lists. Every update rewrites the whole list, and any
+// contract can emit the events that extend it. The values themselves are not limited.
+export const MAX_LISTED_KEYS = 1000;
+
+/** The list with the value added: the same list if it has it, is full, or the value is oversized. */
+export function addToList<T extends string | bigint>(list: readonly T[] | undefined, value: T): readonly T[] | undefined {
+  if (list && (list.length >= MAX_LISTED_KEYS || list.includes(value))) return list;
+  if (typeof value === "string" && !isIndexable(value)) return list;
+  return [...(list ?? []), value];
 }
 
 // ─── Name Preimage ──────────────────────────────────────────────────────────

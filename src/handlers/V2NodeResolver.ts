@@ -1,7 +1,7 @@
 import { indexer } from "envio";
 import { onV2Chains } from "../lib/v2-deployments";
 import { makeV2RegistryId } from "../lib/v2-helpers";
-import { hasNullByte } from "../lib/helpers";
+import { hasNullByte, isIndexable } from "../lib/helpers";
 import { ETH_COIN_TYPE } from "../lib/protocol-acceleration";
 
 // Node-keyed record events, matched on any address (see config.yaml). Rows are
@@ -37,7 +37,7 @@ indexer.onEvent({ contract: "V2NodeResolver", event: "AddressChanged", wildcard:
 
 indexer.onEvent({ contract: "V2NodeResolver", event: "TextChanged", wildcard: true, where: onV2Chains }, async ({ event, context }) => {
   const { node, key, value } = event.params;
-  if (hasNullByte(key)) return;
+  if (hasNullByte(key) || !isIndexable(key)) return; // the key is part of the row id
   const resolver = event.srcAddress.toLowerCase();
   const id = `${recordId(event.chainId, resolver, node)}-${key}`;
   if (value === "") {
