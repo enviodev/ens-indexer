@@ -1,13 +1,12 @@
-// Builds src/lib/labels.bin.gz: the labels of graph-node's public label table that ENS
+// Builds src/lib/labels.bin: the labels of graph-node's public label table that ENS
 // names use (layout in src/lib/labels.ts). Run it now and then to pick up labels first
 // used since the last build; the new names show after a resync.
 //
 //   curl -O https://storage.googleapis.com/ens-files/ens_names.sql.gz   # 6.4 GB, MIT (graphprotocol/ens-rainbow)
 //   ENVIO_API_TOKEN=... node scripts/build-labels.mjs hashes hashes.txt
-//   gunzip -c ens_names.sql.gz | node scripts/build-labels.mjs build hashes.txt src/lib/labels.bin.gz
+//   gunzip -c ens_names.sql.gz | node scripts/build-labels.mjs build hashes.txt src/lib/labels.bin
 import fs from "node:fs";
 import readline from "node:readline";
-import { gzipSync } from "node:zlib";
 import { keccak256, namehash } from "viem";
 
 const [, , command, hashFile, outFile] = process.argv;
@@ -106,6 +105,6 @@ async function build() {
   head.writeUInt32BE(prefixes.length);
   prefixes.forEach((prefix, i) => head.writeBigUInt64BE(prefix, 4 + i * 8));
   const data = Buffer.concat([head, Buffer.from(labels.map((label) => label.length)), ...labels]);
-  fs.writeFileSync(outFile, gzipSync(data, { level: 9 }));
+  fs.writeFileSync(outFile, data);
   console.log({ wanted: wanted.length, rows, found: labels.length, hashMismatch: bad, bytes: fs.statSync(outFile).size });
 }
